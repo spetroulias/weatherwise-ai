@@ -14,12 +14,13 @@ import streamlit as st
 
 
 # External endpoints are called at runtime; no API responses are bundled in the image.
-# The LLM model can be overridden without modifying the source code.
-# APIs and application settings
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-20b")
+
+MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-20b") # The LLM model can be overridden without modifying the source code.
+
+# APIs and application settings
 FORECAST_DAYS = 11  # Today and the next ten days
 TIMEOUT_SECONDS = 15
 REFUSAL = "I can only help with weather forecasts and weather-based activities."
@@ -33,6 +34,7 @@ HOURLY_FIELDS = [
     "cloud_cover",
 ]
 
+#1st LLM API call, understand the question and return a date range or a scope decision.
 # Restrict the first LLM call to three possible actions:
 # select a date range, use all available dates, or reject an unrelated question.
 # The planner returns data only; the application never executes model-generated code.
@@ -47,14 +49,22 @@ FILTER_SCHEMA = {
     "additionalProperties": False,
 }
 
-# Emit operational metrics and sanitized errors without recording API keys or prompts.
+# Get a logger for this Python module
 logger = logging.getLogger(__name__)
+
+# Record INFO messages and anything more serious
+logger.setLevel(logging.INFO)
+
+# Don't forward messages to parent loggers
+logger.propagate = False
+
+# Configure the output if no handler exists
 if not logger.handlers:
     handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    handler.setFormatter(
+        logging.Formatter("%(levelname)s %(name)s: %(message)s")
+    )
     logger.addHandler(handler)
-logger.setLevel(logging.INFO)
-logger.propagate = False
 
 
 # Open-Meteo ---------------------------------------------------------------
