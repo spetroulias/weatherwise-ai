@@ -13,6 +13,8 @@ import requests
 import streamlit as st
 
 
+# External endpoints are called at runtime; no API responses are bundled in the image.
+# The LLM model can be overridden without modifying the source code.
 # APIs and application settings
 GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -31,7 +33,9 @@ HOURLY_FIELDS = [
     "cloud_cover",
 ]
 
-# The planner uses a fixed JSON structure; it never executes generated code.
+# Restrict the first LLM call to three possible actions:
+# select a date range, use all available dates, or reject an unrelated question.
+# The planner returns data only; the application never executes model-generated code.
 FILTER_SCHEMA = {
     "type": "object",
     "properties": {
@@ -43,6 +47,7 @@ FILTER_SCHEMA = {
     "additionalProperties": False,
 }
 
+# Emit operational metrics and sanitized errors without recording API keys or prompts.
 logger = logging.getLogger(__name__)
 if not logger.handlers:
     handler = logging.StreamHandler()
@@ -60,6 +65,7 @@ def find_city(city: str) -> dict:
     if not city:
         raise ValueError("Please enter a city name.")
 
+    # Limit geocoding to one match; the UI uses the returned coordinates and timezone.
     response = requests.get(
         GEOCODING_URL,
         params={"name": city, "count": 1, "language": "en", "format": "json"},
@@ -74,6 +80,8 @@ def find_city(city: str) -> dict:
 
 def get_forecast(latitude: float, longitude: float) -> pd.DataFrame:
     """Get hourly forecasts and convert Open-Meteo's JSON into a DataFrame."""
+    # timezone=auto makes hourly timestamps local to the selected city.
+    # The forecast spans today plus the next ten calendar days.
     response = requests.get(
         FORECAST_URL,
         params={
@@ -90,10 +98,12 @@ def get_forecast(latitude: float, longitude: float) -> pd.DataFrame:
     if not hourly or not hourly.get("time"):
         raise ValueError("The weather service returned no hourly forecast.")
 
+    # Fail explicitly when the API schema lacks a field needed for later aggregation.
     missing = [field for field in HOURLY_FIELDS if field not in hourly]
     if missing:
         raise ValueError(f"Missing expected weather fields: {', '.join(missing)}")
 
+    # Use human-readable column names consistently throughout the pipeline.
     return pd.DataFrame({
         "Time": pd.to_datetime(hourly["time"]),
         "Temperature (°C)": hourly["temperature_2m"],
@@ -107,6 +117,7 @@ def get_forecast(latitude: float, longitude: float) -> pd.DataFrame:
 
 def load_weather(city: str):
     """Get the city and its forecast (cached at the Streamlit entrypoint)."""
+    # Geocoding and forecast retrieval stay separate for easier testing.
     location = find_city(city)
     forecast = get_forecast(location["latitude"], location["longitude"])
     return location, forecast
@@ -116,6 +127,8 @@ def load_weather(city: str):
 
 def summarize_forecast(forecast: pd.DataFrame) -> str:
     """Summarize hourly measurements in four-hour windows."""
+    # Reduce hourly rows into compact, clock-aligned windows for the LLM context.
+    # Rain probability uses the maximum, whereas rainfall amount uses the sum.
     periods = (forecast.groupby(pd.Grouper(key="Time", freq="4h"))
         .agg(
             first_hour=("Time", "min"),
@@ -149,6 +162,7 @@ def summarize_forecast(forecast: pd.DataFrame) -> str:
 
 def summarize_days(forecast: pd.DataFrame) -> str:
     """Use compact daily values for comparisons across several days."""
+    # Group by local calendar day. A first/last day may contain fewer than 24 hours.
     daily = (forecast.assign(day=forecast["Time"].dt.date)
         .groupby("day", sort=True)
         .agg(
@@ -163,6 +177,7 @@ def summarize_days(forecast: pd.DataFrame) -> str:
     )
 
     lines = []
+    # Mark incomplete days so the answer can qualify comparisons appropriately.
     for row in daily.itertuples(index=False):
         coverage = "full day" if row.hours == 24 else f"partial: {row.hours} hourly values"
         lines.append(
@@ -189,6 +204,8 @@ def summarize_days(forecast: pd.DataFrame) -> str:
 
 def forecast_context(selected: pd.DataFrame) -> str:
     """Send shorter daily summaries when a question covers over three days."""
+    # Daily summaries keep longer questions within a manageable prompt size;
+    # shorter windows retain greater time-of-day detail.
     if selected["Time"].dt.date.nunique() > 3:
         return "DAILY DATA (not hourly readings):\n" + summarize_days(selected)
     return "4-HOUR DATA (may contain partial windows):\n" + summarize_forecast(selected)
@@ -198,6 +215,7 @@ def forecast_context(selected: pd.DataFrame) -> str:
 
 def safe_log_value(value) -> str:
     """Keep API error identifiers safe for logging."""
+    # Provider-supplied error fields are untrusted; strip unusual characters.
     return re.sub(r"[^a-zA-Z0-9_.-]", "", str(value or "unknown"))[:80]
 
 
@@ -205,6 +223,8 @@ def groq_chat(api_key: str, messages: list[dict], *, structured: bool = False) -
     """Call Groq, logging basic metrics and handling short rate-limit delays."""
     payload = {"model": MODEL, "messages": messages}
     if structured:
+        # Only the planning call requests a strict JSON response.
+        # The answer-generation call returns ordinary text.
         payload.update({
             "reasoning_effort": "low",
             "max_completion_tokens": 600,
@@ -214,6 +234,8 @@ def groq_chat(api_key: str, messages: list[dict], *, structured: bool = False) -
             },
         })
 
+    # One retry is permitted for a short, explicit HTTP 429 Retry-After value.
+    # Other API failures propagate to the UI error handler.
     for attempt in range(2):
         started = perf_counter()
         response = requests.post(
@@ -245,6 +267,7 @@ def groq_chat(api_key: str, messages: list[dict], *, structured: bool = False) -
             response.raise_for_status()
 
         data = response.json()
+        # Log token usage and latency to support profiling without storing content.
         usage = data.get("usage") or {}
         logger.info(
             "groq_inference model=%s planner=%s latency_s=%.3f prompt_tokens=%s completion_tokens=%s",
@@ -261,6 +284,8 @@ def groq_chat(api_key: str, messages: list[dict], *, structured: bool = False) -
 
 def resolve_filter(api_key: str, question: str, local_now: datetime, previous_range, recent_messages):
     """First LLM call: turn a question into a time range or a scope decision."""
+    # A previous date interval lets follow-ups such as "what about evening?"
+    # retain the date; recent chat messages provide limited conversational context.
     previous = f"{previous_range['start']} to {previous_range['end']}" if previous_range else "none"
     history = "\n".join(f"{m['role']}: {m['content'][:400]}" for m in recent_messages[-4:])
     instructions = (
@@ -277,6 +302,8 @@ def resolve_filter(api_key: str, question: str, local_now: datetime, previous_ra
         "Use all for comparisons across all available dates or genuinely unclear dates. "
         "For all/unrelated set start and end to null. Never invent dates or availability."
     )
+    # Stage 1 receives the question, local clock, and recent conversation,
+    # but not the complete Open-Meteo forecast DataFrame.
     result = groq_chat(api_key, [
         {"role": "system", "content": instructions},
         {"role": "user", "content": f"Recent conversation:\n{history}\nNew question: {question}"},
@@ -289,6 +316,7 @@ def resolve_filter(api_key: str, question: str, local_now: datetime, previous_ra
 
 def select_forecast(upcoming: pd.DataFrame, plan: dict):
     """Apply the planner's dates using Pandas, not code generated by the model."""
+    # "all" means no date restriction; "unrelated" is handled earlier by the UI.
     if plan["scope"] != "range":
         return upcoming, None
     try:
@@ -299,12 +327,16 @@ def select_forecast(upcoming: pd.DataFrame, plan: dict):
     except (TypeError, ValueError):
         return upcoming, None
 
+    # Inclusive start / exclusive end avoids double-counting boundary hours.
+    # Filtering is deterministic Pandas code, not an instruction executed from the LLM.
     selected = upcoming.loc[(upcoming["Time"] >= start) & (upcoming["Time"] < end)]
     return selected, {"start": start.isoformat(), "end": end.isoformat()}
 
 
 def build_answer_prompt(place: str, local_now: datetime, selected: pd.DataFrame) -> str:
     """Second LLM call: explain only the relevant forecast, in English."""
+    # Stage 2 receives just the selected forecast summary, location, and local time.
+    # The system prompt constrains the response to supplied weather information.
     return (
         "You are WeatherWise, a weather-only assistant. Always respond in natural English. "
         "Answer weather questions and weather-dependent activities only. "
@@ -332,6 +364,7 @@ def show_groq_error(error: Exception) -> None:
     """Display safe, English-only messages when Groq cannot complete a request."""
     if isinstance(error, requests.HTTPError) and error.response is not None:
         status = error.response.status_code
+        # A rate-limit response is different from an invalid request or an outage.
         if status == 429:
             delay = error.response.headers.get("retry-after", "").strip()
             if delay.isdigit():
@@ -353,6 +386,8 @@ def main() -> None:
     st.title("🌤️ WeatherWise AI")
     st.caption("Ask about the weather or weather-dependent activities.")
 
+    # Streamlit re-executes the script after interactions; session_state preserves
+    # the chosen city, chat history and last time range between reruns.
     for key, default in (("city", "Athens"), ("messages", []), ("last_forecast_range", None)):
         if key not in st.session_state:
             st.session_state[key] = default
@@ -367,6 +402,7 @@ def main() -> None:
                 st.session_state.update(city=city.strip(), messages=[], last_forecast_range=None)
                 st.rerun()
 
+    # Resolve the selected city and retrieve its forecast before handling questions.
     try:
         location, forecast = load_weather(st.session_state["city"])
     except (requests.RequestException, ValueError, KeyError, TypeError) as error:
@@ -376,6 +412,8 @@ def main() -> None:
 
     place = ", ".join(str(x) for x in (location.get("name"), location.get("country")) if x)
     local_now = datetime.now(ZoneInfo(location.get("timezone") or "UTC"))
+    # Open-Meteo's local timestamps are timezone-naive; remove elapsed hours
+    # before building context so answers refer only to current/future forecasts.
     upcoming = forecast.loc[forecast["Time"] >= local_now.replace(tzinfo=None)]
 
     st.write(f"**Forecast location:** {place}")
@@ -385,6 +423,7 @@ def main() -> None:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
+    # Display existing messages first; process only when a new chat input exists.
     question = st.chat_input("e.g. Which day next week is best for running?", max_chars=1000)
     if not question:
         return
@@ -394,6 +433,7 @@ def main() -> None:
         st.markdown(question)
 
     with st.chat_message("assistant"):
+        # Read the credential from the environment, never from chat or source code.
         key = os.getenv("GROQ_API_KEY")
         if not key:
             st.error("The AI service is not configured.")
@@ -411,11 +451,13 @@ def main() -> None:
                                       st.session_state["last_forecast_range"],
                                       st.session_state["messages"][:-1])
 
+            # Reject non-weather questions without making the second Groq request.
             if plan["scope"] == "unrelated":
                 st.markdown(REFUSAL)
                 st.session_state["messages"].append({"role": "assistant", "content": REFUSAL})
                 return
 
+            # Filter the hourly data in Python, then pass only its summary to Groq.
             selected, period = select_forecast(upcoming, plan)
             if selected.empty:
                 st.warning("There is no available forecast for that period. Choose a date within the forecast window.")
@@ -430,14 +472,17 @@ def main() -> None:
                 ])
             st.markdown(answer)
             st.session_state["messages"].append({"role": "assistant", "content": answer})
+            # Save the resolved period only after an answer succeeds.
             st.session_state["last_forecast_range"] = period
 
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as error:
+            # Keep failures out of chat history so the next attempt is not polluted.
             show_groq_error(error)
             st.session_state["messages"].pop()
 
 
 if __name__ == "__main__":
-    # Keep the cache wrapper in Python; the production image imports a Nuitka module.
+    # Cache Open-Meteo results for 15 minutes to reduce repeated API requests.
+    # Keep the wrapper in Python; the production image imports a Nuitka module.
     load_weather = st.cache_data(ttl=900)(load_weather)
     main()
