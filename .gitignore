@@ -6,3 +6,6 @@ __pycache__/
 submission/
 *.zip
 *.mp4
+# Local academic documents
+WeatherWise_AI_Presentation_Revised.pptx
+WeatherWise_AI_Report_editable.docx
